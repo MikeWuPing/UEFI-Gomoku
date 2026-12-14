@@ -1,0 +1,21 @@
+## @file
+# WuziQi (Gomoku / Five-in-a-Row) package declaration.
+#
+# Pure ASCII only: BaseTools parses meta files with the cp936 code page.
+#
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = WuziQiPkg
+  PACKAGE_GUID                   = 6C1B72E4-9F3A-4D5C-8E21-B7A9F0D4C356
+  PACKAGE_VERSION                = 1.0
+
+[Includes]
+  .
+
+[LibraryClasses]
+
+[Guids]
+  gWuziQiTokenSpaceGuid = { 0x6C1B72E4, 0x9F3A, 0x4D5C, { 0x8E, 0x21, 0xB7, 0xA9, 0xF0, 0xD4, 0xC3, 0x56 } }
+
+[Protocols]

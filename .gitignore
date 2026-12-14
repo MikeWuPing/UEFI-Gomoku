@@ -1,0 +1,6 @@
+Build/
+qemu_disk/
+qemu_disk.img
+run_logs/
+snapshot/
+.workbuddy/

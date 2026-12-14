@@ -1,0 +1,1 @@
+t15 screendump title ret t3 screendump game hover|400|300 t1 btn|left t2 screendump move

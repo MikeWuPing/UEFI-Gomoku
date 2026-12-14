@@ -1,0 +1,63 @@
+## @file
+# WuziQi: Gomoku (Five-in-a-Row) UEFI Shell application.
+# GOP graphics with double buffering, keyboard + mouse input,
+# human-vs-AI play with four AI difficulty levels.
+#
+# Pure ASCII only: BaseTools parses meta files with the cp936 code page.
+#
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = WuziQi
+  FILE_GUID                      = 9F4EA517-C26D-408F-B154-EADCF307F689
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = UefiMain
+
+[Sources]
+  Main.c
+  Game.c
+  Game.h
+  Ai.c
+  Ai.h
+  Render.c
+  Render.h
+  Font8x8.c
+  Font8x8.h
+  Font16x16.c
+  Font16x16.h
+  Font16x16Table.c
+  Font12x16.c
+  Font12x16.h
+  Font12x16Table.c
+  Input.c
+  Input.h
+  Version.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  ShellPkg/ShellPkg.dec
+  WuziQiPkg/WuziQiPkg.dec
+
+[LibraryClasses]
+  UefiLib
+  UefiBootServicesTableLib
+  UefiApplicationEntryPoint
+  BaseMemoryLib
+  BaseLib
+  PrintLib
+  DebugLib
+  MemoryAllocationLib
+  ShellLib
+  # MSVC synthesizes memset/memcpy calls for struct copies and array fills
+  # in freestanding builds; CompilerIntrinsicsLib provides them.
+  CompilerIntrinsicsLib
+
+[Protocols]
+  gEfiGraphicsOutputProtocolGuid
+  gEfiSimpleTextInputExProtocolGuid
+  gEfiSimplePointerProtocolGuid
+  gEfiAbsolutePointerProtocolGuid
+
+[Depex]
+  TRUE
