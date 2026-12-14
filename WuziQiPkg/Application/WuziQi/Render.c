@@ -12,8 +12,20 @@
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiLib.h>
 #include <Library/MemoryAllocationLib.h>
+#include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
 #include <Protocol/GraphicsOutput.h>
+
+/* Forward declaration: the FX helpers below blend onto existing pixels,
+   but RenderPixelBlend itself is defined further down in this file. */
+static void
+RenderPixelBlend (
+  RenderCtx *Ctx,
+  UINT32     X,
+  UINT32     Y,
+  UINT32     Color,
+  UINT32     T
+  );
 
 /* ------------------------------------------------------------------ */
 /* Color conversion                                                     */
@@ -178,8 +190,8 @@ RenderInit (
     }
   }
 
-  /* Layout: board on the left, panel on the right. */
-  Ctx->PanelW   = 300;
+  /* Layout: board fills the left area, HUD glass floats on the right. */
+  Ctx->PanelW   = 264;
   Ctx->PanelX   = Ctx->Width - Ctx->PanelW;
   {
     UINT32 availW = Ctx->PanelX - 40;
@@ -192,8 +204,8 @@ RenderInit (
     if (cell < 20) {
       cell = 20;
     }
-    if (cell > 44) {
-      cell = 44;
+    if (cell > 46) {
+      cell = 46;
     }
     Ctx->Cell = cell;
   }
@@ -437,6 +449,77 @@ Isqrt (
   return Res;
 }
 
+/* Deterministic 2D hash -> 0..255. */
+static UINT32
+Hash2d (
+  UINT32 X,
+  UINT32 Y
+  )
+{
+  UINT32 h = X * 374761393u + Y * 668265263u;
+  h = (h ^ (h >> 13)) * 1274126177u;
+  return (h ^ (h >> 16)) & 0xFF;
+}
+
+/* Smooth value noise (bilinear over an 8px lattice), 0..255. All mixing is
+   done in signed math: unsigned subtraction would wrap to huge values when
+   b < a and poison every downstream lerp with an out-of-range T. */
+static UINT32
+ValueNoise (
+  UINT32 X,
+  UINT32 Y
+  )
+{
+  UINT32 gx = X / 8;
+  UINT32 gy = Y / 8;
+  UINT32 fx = (X % 8) * 255 / 8;
+  UINT32 fy = (Y % 8) * 255 / 8;
+  UINT32 a = Hash2d (gx, gy);
+  UINT32 b = Hash2d (gx + 1, gy);
+  UINT32 c = Hash2d (gx, gy + 1);
+  UINT32 d = Hash2d (gx + 1, gy + 1);
+  INT32  top = (INT32)a + (((INT32)b - (INT32)a) * (INT32)fx) / 255;
+  INT32  bot = (INT32)c + (((INT32)d - (INT32)c) * (INT32)fx) / 255;
+  INT32  out = top + ((bot - top) * (INT32)fy) / 255;
+
+  if (out < 0) {
+    out = 0;
+  }
+  if (out > 255) {
+    out = 255;
+  }
+  return (UINT32)out;
+}
+
+/* Drifting light motes for the title backdrop. Stateless: each mote's
+   position is a pure function of (index, Tick), so there is no per-frame
+   storage and the field loops seamlessly as Tick advances. */
+static void
+RenderParticles (
+  RenderCtx *Ctx
+  )
+{
+  UINT32 i;
+
+  for (i = 0; i < 26; i++) {
+    UINT32 h1 = Hash2d (i * 7 + 1, 101);
+    UINT32 h2 = Hash2d (i * 7 + 2, 202);
+    UINT32 h3 = Hash2d (i * 7 + 3, 303);
+    UINT32 x  = h1 % Ctx->Width;
+    UINT32 speed = 12 + (h2 % 36);              /* px per 256 ticks */
+    UINT32 base  = h3 % Ctx->Height;
+    UINT32 y     = (base + Ctx->Tick * speed / 256) % Ctx->Height;
+    UINT32 tw    = 90 + (h2 & 0x3F)
+                 + ((Ctx->Tick * (6 + i % 5)) & 0x2F);
+    if (tw > 190) {
+      tw = 190;
+    }
+    RenderPixelBlend (Ctx, x, y, COLOR_TEAL, tw);
+    RenderPixelBlend (Ctx, x + 1, y, COLOR_TEAL, tw / 2);
+    RenderPixelBlend (Ctx, x, y + 1, COLOR_TEAL, tw / 3);
+  }
+}
+
 /* Vertical linear gradient. */
 static void
 RenderGradientV (
@@ -677,27 +760,32 @@ RenderStoneBlack (
   /* Highlight center offset toward upper-left. */
   int hx = -rr / 3;
   int hy = -rr / 3;
-  int hl = (rr / 3) * (rr / 3) * 2;   /* highlight radius^2 * 2 */
+  int hl = (rr / 3) * (rr / 3) * 2;
 
-  /* Thin cool rim so the black stone separates from the dark slate. */
-  RenderCircle (Ctx, CX, CY, rr + 1, COLOR_METAL);
+  /* Deep-wood rim so the glass stone separates from the board. */
+  RenderCircle (Ctx, CX, CY, rr + 1, COLOR_FRAME);
 
   for (dy = -rr; dy <= rr; dy++) {
     for (dx = -rr; dx <= rr; dx++) {
-      if (dx * dx + dy * dy <= rr2) {
+      int dist2 = dx * dx + dy * dy;
+      if (dist2 <= rr2) {
         UINT32 Xp = (UINT32)((int)CX + dx);
         UINT32 Yp = (UINT32)((int)CY + dy);
         int    hd = (dx - hx) * (dx - hx) + (dy - hy) * (dy - hy);
         UINT32 Color;
-        if (hd <= hl / 4) {
-          /* bright specular highlight */
-          Color = LerpColor (COLOR_STONE_HI, COLOR_WHITE, 150);
+        if (hd <= hl / 5) {
+          /* tight specular highlight: polished glass */
+          Color = COLOR_WHITE;
         } else if (hd <= hl) {
-          /* gradient from highlight to base black */
           Color = LerpColor (COLOR_STONE_HI, COLOR_BLACK, (UINT32)hd * 255 / hl);
         } else {
-          /* base black, darkening toward lower-right rim */
           Color = LerpColor (COLOR_BLACK, COLOR_STONE_LO, 60);
+        }
+        /* rim light: a cool band hugging the edge, brighter on the lower
+           right where light bounces back off the board */
+        if (dist2 >= rr2 - 2 * rr - 2) {
+          UINT32 T = (dy < 0) ? 40 : 85;
+          Color = LerpColor (Color, COLOR_STONE_RIM, T);
         }
         if (Xp < Ctx->Width && Yp < Ctx->Height) {
           Ctx->BackBuffer[Yp * Ctx->Width + Xp] = ToPixel (Ctx, Color);
@@ -723,21 +811,28 @@ RenderStoneWhite (
   int hy = -rr / 3;
   int hl = (rr / 3) * (rr / 3) * 2;
 
+  /* Warm golden rim: porcelain glow against the wood. */
+  RenderCircle (Ctx, CX, CY, rr + 1, COLOR_WHI_RIM);
+
   for (dy = -rr; dy <= rr; dy++) {
     for (dx = -rr; dx <= rr; dx++) {
-      if (dx * dx + dy * dy <= rr2) {
+      int dist2 = dx * dx + dy * dy;
+      if (dist2 <= rr2) {
         UINT32 Xp = (UINT32)((int)CX + dx);
         UINT32 Yp = (UINT32)((int)CY + dy);
         int    hd = (dx - hx) * (dx - hx) + (dy - hy) * (dy - hy);
         UINT32 Color;
-        if (hd <= hl / 4) {
+        if (hd <= hl / 5) {
           Color = COLOR_WHITE;
         } else if (hd <= hl) {
           Color = LerpColor (COLOR_WHITE, 0xF4F4F4, (UINT32)hd * 255 / hl);
         } else {
-          /* shadow side toward lower-right; kept light so the stone reads as
-             white porcelain rather than grey plastic */
           Color = LerpColor (0xF4F4F4, COLOR_WHI_LO, 96);
+        }
+        /* rim light: warm reflection band near the edge */
+        if (dist2 >= rr2 - 2 * rr - 2) {
+          UINT32 T = (dy < 0) ? 26 : 55;
+          Color = LerpColor (Color, COLOR_WHI_RIM, T);
         }
         if (Xp < Ctx->Width && Yp < Ctx->Height) {
           Ctx->BackBuffer[Yp * Ctx->Width + Xp] = ToPixel (Ctx, Color);
@@ -802,6 +897,80 @@ RenderWinHighlight (
   }
 }
 
+/* Cached procedural wood texture for the playing surface. Generated once
+   per geometry; later frames just copy rows out of the cache. */
+static EFI_GRAPHICS_OUTPUT_BLT_PIXEL *WoodCache = NULL;
+static UINT32 WoodCacheW = 0;
+static UINT32 WoodCacheH = 0;
+
+/* Procedural lacquered-wood surface: vertical grain bands warped by smooth
+   value noise, fine pore speckle, a diagonal lacquer sheen and edge shading.
+   Renders into Dst (W*H pixels). */
+static void
+RenderWoodSurface (
+  RenderCtx                     *Ctx,
+  EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Dst,
+  UINT32                         W,
+  UINT32                         H
+  )
+{
+  UINT32 r;
+  UINT32 c;
+
+  for (r = 0; r < H; r++) {
+    for (c = 0; c < W; c++) {
+      /* Low-frequency warp bends the grain bands; high frequency adds pores. */
+      UINT32 Warp  = ValueNoise (c / 2 + 900, r / 5 + 700);
+      UINT32 Pore  = ValueNoise (c * 3 + 55, r * 3 + 66);
+      UINT32 BandX = c + ((Warp * 5) / 32) * 2;    /* up to ~10px sway */
+      UINT32 Band  = (BandX / 34) & 1;
+      UINT32 Tint;
+      UINT32 Color;
+
+      if (Band) {
+        Tint = 26 + ((Warp * 3) / 24);
+        Color = LerpColor (COLOR_WOOD, COLOR_WOOD_LO, Tint);
+      } else {
+        Tint = 20 + ((Warp * 3) / 24);
+        Color = LerpColor (COLOR_WOOD_HI, COLOR_WOOD, Tint);
+      }
+      /* pores: darken scattered speckle */
+      if ((Pore & 0x1C) == 4) {
+        Color = LerpColor (Color, COLOR_WOOD_LO, 26);
+      }
+      /* lacquer sheen: one soft diagonal highlight band */
+      {
+        UINT32 d;
+        INT32  dd = (INT32)(c + r) - (INT32)((W + H) * 5 / 12);
+        if (dd < 0) {
+          dd = -dd;
+        }
+        d = (UINT32)dd;
+        if (d < 70) {
+          Color = LerpColor (Color, COLOR_WOOD_GLOW, (70 - d) * 22 / 70);
+        }
+      }
+      /* vignette: darken toward the surface rim */
+      {
+        UINT32 m = r;
+        if (c < m) {
+          m = c;
+        }
+        if (H - 1 - r < m) {
+          m = H - 1 - r;
+        }
+        if (W - 1 - c < m) {
+          m = W - 1 - c;
+        }
+        if (m < 14) {
+          Color = LerpColor (Color, COLOR_WOOD_EDGE, (14 - m) * 10);
+        }
+      }
+      Dst[r * W + c] = ToPixel (Ctx, Color);
+    }
+  }
+}
+
 void
 RenderWoodBoard (
   RenderCtx *Ctx,
@@ -812,47 +981,56 @@ RenderWoodBoard (
   )
 {
   UINT32 r;
-  UINT32 c;
-  UINT32 Border = 10;
-  UINT32 Seed;
+  UINT32 Border = 12;
+  UINT32 SW = W - 2 * Border;
+  UINT32 SH = H - 2 * Border;
 
-  /* Brushed-metal outer frame: bright top/left, dark bottom/right, with a
-     chamfered corner treatment. This reads as a modern glass/metal bezel
-     rather than the old flat wooden plank. */
-  RenderRoundRect (Ctx, X, Y, W, H, 14, COLOR_METAL_LO);
-  RenderRoundRect (Ctx, X + 1, Y + 1, W - 2, H - 2, 13, COLOR_METAL);
-  /* top + left highlight */
-  RenderRect (Ctx, X + 3, Y + 1, W - 6, 2, COLOR_METAL_HI);
-  RenderRect (Ctx, X + 1, Y + 3, 2, H - 6, COLOR_METAL_HI);
-  /* bottom + right shadow */
-  RenderRect (Ctx, X + 3, Y + H - 3, W - 6, 2, COLOR_METAL_LO);
-  RenderRect (Ctx, X + W - 3, Y + 3, 2, H - 6, COLOR_METAL_LO);
-  RenderRoundOutline (Ctx, X, Y, W, H, 14, COLOR_INK);
+  /* Deep-wood outer frame with a bevel: light top/left, dark bottom/right,
+     rounded silhouette and corner studs. */
+  RenderRoundRect (Ctx, X, Y, W, H, 14, COLOR_INK);
+  RenderRoundRect (Ctx, X + 1, Y + 1, W - 2, H - 2, 13, COLOR_WOOD_EDGE);
+  RenderRoundRect (Ctx, X + 2, Y + 2, W - 4, H - 4, 12,
+                   LerpColor (COLOR_WOOD_EDGE, COLOR_WOOD, 70));
+  /* bevel highlights */
+  RenderRect (Ctx, X + 4, Y + 2, W - 8, 2, COLOR_WOOD_HI);
+  RenderRect (Ctx, X + 2, Y + 4, 2, H - 8, COLOR_WOOD_HI);
+  RenderRect (Ctx, X + 4, Y + H - 4, W - 8, 2, COLOR_WOOD_EDGE);
+  RenderRect (Ctx, X + W - 4, Y + 4, 2, H - 8, COLOR_WOOD_EDGE);
+  /* corner studs */
+  RenderCircle (Ctx, X + 14, Y + 14, 3, COLOR_METAL);
+  RenderCircle (Ctx, X + W - 14, Y + 14, 3, COLOR_METAL);
+  RenderCircle (Ctx, X + 14, Y + H - 14, 3, COLOR_METAL);
+  RenderCircle (Ctx, X + W - 14, Y + H - 14, 3, COLOR_METAL);
+  RenderCircle (Ctx, X + 14, Y + 14, 1, COLOR_METAL_HI);
+  RenderCircle (Ctx, X + W - 14, Y + 14, 1, COLOR_METAL_HI);
+  RenderCircle (Ctx, X + 14, Y + H - 14, 1, COLOR_METAL_HI);
+  RenderCircle (Ctx, X + W - 14, Y + H - 14, 1, COLOR_METAL_HI);
 
-  /* Slate playing surface with a deterministic fine texture. No regular
-     stripes: a tiny LCG per pixel gives a subtle stone grain. */
-  Seed = 0x13579BDFu;
-  for (r = 0; r < H - 2 * Border; r++) {
-    for (c = 0; c < W - 2 * Border; c++) {
-      UINT32 Color = COLOR_SLAB;
-      UINT32 V;
-      Seed = Seed * 1664525u + 1013904223u;
-      V = (Seed >> 24) & 0x0F;
-      if (V < 3) {
-        Color = COLOR_SLAB_DK;
-      } else if (V > 12) {
-        Color = COLOR_SLAB_LT;
-      }
-      /* faint vignette: darken toward the edges */
-      if (r < 6 || c < 6 || r + 6 >= H - 2 * Border || c + 6 >= W - 2 * Border) {
-        Color = LerpColor (Color, COLOR_METAL_LO, 30);
-      }
-      RenderPixel (Ctx, X + Border + c, Y + Border + r, Color);
+  /* Playing surface: generate once, then copy from cache every frame. */
+  if (WoodCache == NULL || WoodCacheW != SW || WoodCacheH != SH) {
+    if (WoodCache != NULL) {
+      FreePool (WoodCache);
+      WoodCache = NULL;
+    }
+    WoodCache = AllocatePool ((UINTN)SW * SH * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
+    if (WoodCache == NULL) {
+      /* Fall back to a flat fill if the allocation fails. */
+      RenderRect (Ctx, X + Border, Y + Border, SW, SH, COLOR_WOOD);
+      return;
+    }
+    WoodCacheW = SW;
+    WoodCacheH = SH;
+    RenderWoodSurface (Ctx, WoodCache, SW, SH);
+  }
+  {
+    EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Base =
+      Ctx->BackBuffer + (UINTN)Y * Ctx->Width + X;
+    for (r = 0; r < SH; r++) {
+      CopyMem (Base + (UINTN)r * Ctx->Width,
+               WoodCache + (UINTN)r * SW,
+               (UINTN)SW * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
     }
   }
-  /* inner bevel: a thin dark line where slate meets metal */
-  RenderRectOutline (Ctx, X + Border - 1, Y + Border - 1,
-                     W - 2 * Border + 2, H - 2 * Border + 2, COLOR_METAL_LO);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1511,6 +1689,27 @@ RenderTitle (
   /* Deep-space gradient backdrop. */
   RenderGradientV (Ctx, 0, 0, W, Ctx->Height, 0x0E1720, 0x1E2C3A);
 
+  /* Breathing halo behind the heading: brightness follows a triangle wave
+     over Tick, giving the menu a subtle pulse. */
+  {
+    UINT32 Span = 64;
+    UINT32 Phase = Ctx->Tick % (Span * 2);
+    UINT32 Tri = (Phase < Span) ? Phase : (Span * 2 - Phase);
+    UINT32 Glow = 14 + Tri * 26 / Span;
+    UINT32 hy;
+    for (hy = 70; hy < 240; hy++) {
+      UINT32 rowW = 300 + (hy - 70) * (hy < 155 ? 6 : -6);
+      if (rowW > W) {
+        rowW = W;
+      }
+      RenderRect (Ctx, (W - rowW) / 2, hy, rowW, 1,
+                  LerpColor (0x0E1720, COLOR_TEAL, Glow));
+    }
+  }
+
+  /* Drifting light motes (pure function of Tick; redrawn by Main). */
+  RenderParticles (Ctx);
+
   /* Faint board watermarks in the lower corners for a game-like feel. */
   RenderBoardWatermark (Ctx, 44, 470, 30, 6);
   RenderBoardWatermark (Ctx, W - 44 - 5 * 30, 470, 30, 6);
@@ -1635,20 +1834,21 @@ RenderGame (
   UINT32 PX = Ctx->PanelX;
   UINT32 PW = Ctx->PanelW - 20;
 
-  RenderClear (Ctx, COLOR_PANEL);
+  /* Same deep-space backdrop as the title, so the HUD floats on it. */
+  RenderGradientV (Ctx, 0, 0, Ctx->Width, Ctx->Height, 0x0E1720, 0x1E2C3A);
 
-  /* Board: wooden grain, frame, grid, star points. */
-  RenderWoodBoard (Ctx, Ctx->BoardX - 10, Ctx->BoardY - 10,
-                   Ctx->Cell * BOARD_SIZE + 20, Ctx->Cell * BOARD_SIZE + 20);
+  /* Board: lacquered wood, bevelled frame, grid, star points. */
+  RenderWoodBoard (Ctx, Ctx->BoardX - 12, Ctx->BoardY - 12,
+                   Ctx->Cell * BOARD_SIZE + 24, Ctx->Cell * BOARD_SIZE + 24);
   for (R = 0; R < BOARD_SIZE; R++) {
     RenderLine (Ctx, Ctx->BoardX, Ctx->BoardY + R * Ctx->Cell,
                 Ctx->BoardX + (BOARD_SIZE - 1) * Ctx->Cell,
-                Ctx->BoardY + R * Ctx->Cell, COLOR_GRID_LITE);
+                Ctx->BoardY + R * Ctx->Cell, COLOR_GRID);
   }
   for (C = 0; C < BOARD_SIZE; C++) {
     RenderLine (Ctx, Ctx->BoardX + C * Ctx->Cell, Ctx->BoardY,
                 Ctx->BoardX + C * Ctx->Cell,
-                Ctx->BoardY + (BOARD_SIZE - 1) * Ctx->Cell, COLOR_GRID_LITE);
+                Ctx->BoardY + (BOARD_SIZE - 1) * Ctx->Cell, COLOR_GRID);
   }
   {
     static const UINT32 Stars[5][2] = {
@@ -1658,8 +1858,8 @@ RenderGame (
     for (i = 0; i < 5; i++) {
       UINT32 sx = Ctx->BoardX + Stars[i][1] * Ctx->Cell;
       UINT32 sy = Ctx->BoardY + Stars[i][0] * Ctx->Cell;
-      /* glowing star: dark rim + warm core */
-      RenderCircle (Ctx, sx, sy, 4, COLOR_METAL_LO);
+      /* glowing star: dark wood rim + warm core */
+      RenderCircle (Ctx, sx, sy, 4, COLOR_FRAME);
       RenderCircle (Ctx, sx, sy, 2, COLOR_STAR_LITE);
     }
   }
@@ -1673,12 +1873,12 @@ RenderGame (
       Lab[0] = (CHAR8)('A' + i);
       Lab[1] = 0;
       RenderText (Ctx, Ctx->BoardX + i * Ctx->Cell + (Ctx->Cell - 8) / 2,
-                  Ctx->BoardY - 21, Lab, COLOR_COORD);
+                  Ctx->BoardY - 21, Lab, COLOR_COORD_WARM);
       Lab[0] = (CHAR8)('0' + (i + 1) / 10);
       Lab[1] = (CHAR8)('0' + (i + 1) % 10);
       Lab[2] = 0;
       RenderText (Ctx, Ctx->BoardX - 27, Ctx->BoardY + i * Ctx->Cell - 4,
-                  Lab, COLOR_COORD);
+                  Lab, COLOR_COORD_WARM);
     }
   }
 
@@ -1688,7 +1888,7 @@ RenderGame (
       if (Game->Board[R][C] != CELL_EMPTY) {
         UINT32 sx = Ctx->BoardX + C * Ctx->Cell;
         UINT32 sy = Ctx->BoardY + R * Ctx->Cell;
-        RenderCircle (Ctx, sx + 3, sy + 3, Ctx->StoneRadius, COLOR_METAL_LO);
+        RenderCircle (Ctx, sx + 3, sy + 3, Ctx->StoneRadius, COLOR_SHADOW);
         if (Game->Board[R][C] == CELL_BLACK) {
           RenderStoneBlack (Ctx, sx, sy, Ctx->StoneRadius);
         } else {
@@ -1737,28 +1937,33 @@ RenderGame (
                        (UINT32)(hw * 2), (UINT32)(hw * 2), COLOR_ACCENT);
   }
 
-  /* ---------------- Sidebar ---------------- */
-  RenderRect (Ctx, PX, 24, PW, Ctx->Height - 100, COLOR_PANEL_LIT);
-  RenderRect (Ctx, PX, 24, PW, 34, COLOR_PANEL);
+  /* ---------------- Sidebar: translucent HUD glass ---------------- */
+  for (R = 24; R < Ctx->Height - 76; R++) {
+    for (C = PX; C < PX + PW; C++) {
+      RenderPixelBlend (Ctx, C, R, COLOR_DIM, 178);
+    }
+  }
+  RenderRoundOutline (Ctx, PX, 24, PW, Ctx->Height - 100, 10, COLOR_METAL);
+  RenderRect (Ctx, PX + 12, 56, PW - 24, 2, COLOR_CARD_HI);
   RenderCjkString (Ctx, PX + 16, 33, CjkLevel, COLOR_ACCENT);
 
   RenderIcon (Ctx, PX + 14, 72, 44, Level);
   RenderCjkString (Ctx, PX + 68, 86, CjkLevelWords[Level], COLOR_TEXT);
-  Text12 (Ctx, PX + 14, 124, "CLICK TO CHANGE", COLOR_PANEL);
-  RenderRect (Ctx, PX + 14, 148, PW - 28, 2, COLOR_PANEL);
+  Text12 (Ctx, PX + 14, 124, "CLICK TO CHANGE", COLOR_PANEL_LIT);
+  RenderRect (Ctx, PX + 14, 148, PW - 28, 2, COLOR_CARD_HI);
 
   /* Match score across rounds. */
   ScoreRound (Ctx, PX + 14, 160, RoundNo);
   ScoreTally (Ctx, PX + 14, 188, Wins, Losses);
-  RenderRect (Ctx, PX + 14, 216, PW - 28, 2, COLOR_PANEL);
+  RenderRect (Ctx, PX + 14, 216, PW - 28, 2, COLOR_CARD_HI);
 
-  Text12 (Ctx, PX + 14, 228, "MODE", COLOR_PANEL);
+  Text12 (Ctx, PX + 14, 228, "MODE", COLOR_PANEL_LIT);
   RenderCjkString (Ctx, PX + 74, 226, Game->Mode == PLAY_PVE ? CjkPve : CjkPvp, COLOR_TEXT);
 
   {
     CHAR8  Buf[16];
     UINT32 Len = UintToAscii (Game->MoveCount, Buf);
-    Text12 (Ctx, PX + 14, 254, "MOVES", COLOR_PANEL);
+    Text12 (Ctx, PX + 14, 254, "MOVES", COLOR_PANEL_LIT);
     Text12 (Ctx, PX + 94, 254, Buf, COLOR_ACCENT);
     (void)Len;
   }
@@ -1776,7 +1981,7 @@ RenderGame (
     UintToAscii (Game->WhiteCount, Buf);
     Text12 (Ctx, PX + 126 + 2 * FONT12X16_ADVANCE, 282, Buf, COLOR_TEXT);
   }
-  RenderRect (Ctx, PX + 14, 306, PW - 28, 2, COLOR_PANEL);
+  RenderRect (Ctx, PX + 14, 306, PW - 28, 2, COLOR_CARD_HI);
 
   /* Move history: last eight moves from the game record. */
   RenderCjkString (Ctx, PX + 14, 316, CjkHistory, COLOR_ACCENT);
@@ -1811,11 +2016,11 @@ RenderGame (
       Start++;
     }
     if (Shown == 0) {
-      Text12 (Ctx, PX + 16, 344, "-", COLOR_PANEL);
+      Text12 (Ctx, PX + 16, 344, "-", COLOR_PANEL_LIT);
     }
   }
 
-  RenderRect (Ctx, PX + 14, 516, PW - 28, 2, COLOR_PANEL);
+  RenderRect (Ctx, PX + 14, 516, PW - 28, 2, COLOR_CARD_HI);
   RenderCjkString (Ctx, PX + 14, 526, CjkTurn, COLOR_ACCENT);
   if (Game->Status != STATUS_PLAYING) {
     RenderCjkString (Ctx, PX + 74, 526, CjkResult, COLOR_TEXT);
@@ -1824,12 +2029,12 @@ RenderGame (
   } else {
     RenderCjkString (Ctx, PX + 74, 526, CjkYou, COLOR_ACCENT);
   }
-  RenderRect (Ctx, PX + 14, 560, PW - 28, 2, COLOR_PANEL);
+  RenderRect (Ctx, PX + 14, 560, PW - 28, 2, COLOR_CARD_HI);
 
-  Text12 (Ctx, PX + 14, 574, "U =", COLOR_PANEL);
-  RenderCjkString (Ctx, PX + 14 + 4 * FONT12X16_ADVANCE, 572, CjkUndo, COLOR_PANEL);
-  Text12 (Ctx, PX + 14, 600, "N = NEW ROUND", COLOR_PANEL);
-  Text12 (Ctx, PX + 14, 626, "ESC = MENU", COLOR_PANEL);
+  Text12 (Ctx, PX + 14, 574, "U =", COLOR_PANEL_LIT);
+  RenderCjkString (Ctx, PX + 14 + 4 * FONT12X16_ADVANCE, 572, CjkUndo, COLOR_PANEL_LIT);
+  Text12 (Ctx, PX + 14, 600, "N = NEW ROUND", COLOR_PANEL_LIT);
+  Text12 (Ctx, PX + 14, 626, "ESC = MENU", COLOR_PANEL_LIT);
 
   /* Status bar */
   if (Game->Status == STATUS_BLACK_WIN) {

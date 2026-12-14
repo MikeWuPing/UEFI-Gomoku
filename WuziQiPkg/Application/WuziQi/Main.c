@@ -534,6 +534,10 @@ UefiMain (
       }
       HandleMouse (&App, &Mouse);
       DrawScreen (&App);
+    } else if (App.Rnd.Screen == SCREEN_TITLE && (App.Tick % 3) == 0) {
+      /* Idle title screen: redraw every 30ms so the particle field and the
+         breathing halo animate even without user input. */
+      DrawScreen (&App);
     } else if (App.Rnd.Screen == SCREEN_GAME &&
                App.Game.Status != STATUS_PLAYING) {
       /* Result overlay stays up until the player clicks (restart/menu). */
