@@ -24,9 +24,9 @@ from PIL import Image
 
 N = 15
 # Layout for 1280x800 (Render.c: BoardX/BoardY/Cell/StoneRadius).
-BOARD_X = 160
-BOARD_Y = 70
-CELL = 44
+BOARD_X = 170
+BOARD_Y = 62
+CELL = 45
 
 EMPTY, BLACK, WHITE = 0, 1, 2
 
@@ -120,7 +120,7 @@ def game_over_image(im):
     # The result panel now fills the sidebar from y=24, with its gold frame
     # at (PanelX, 24); the old centred panel corner was (975, 235).
     for y in range(24, 33):
-        for x in range(978, 987):
+        for x in range(1017, 1026):
             p = px[x, y]
             if p[0] > 200 and p[1] > 150 and p[2] < 120:
                 return True
@@ -332,7 +332,6 @@ def main():
                     sys.exit("game did not start (still on the title screen)")
             human_moves = 0
 
-        human_moves = 0
         for step in range(a.max_moves):
             board = read_board(path, cur)
             tgt = choose_move(board, BLACK, WHITE, weak=a.weak)
