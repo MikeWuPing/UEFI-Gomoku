@@ -4,3 +4,6 @@ qemu_disk.img
 run_logs/
 snapshot/
 .workbuddy/
+*.obj
+*.pdb
+*.dll
